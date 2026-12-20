@@ -1,14 +1,38 @@
+import html
 import io
 import math
 import re
 from collections import Counter
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
+from xml.sax.saxutils import escape as xml_escape
 
+import openpyxl
+from openpyxl.formatting.rule import CellIsRule
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
 import pandas as pd
 import streamlit as st
 from groq import Groq
 from pypdf import PdfReader
+
+try:
+    from reportlab.lib import colors as rl_colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import mm
+    from reportlab.platypus import (
+        HRFlowable,
+        PageBreak,
+        Paragraph,
+        SimpleDocTemplate,
+        Spacer,
+        Table,
+        TableStyle,
+    )
+    HAS_REPORTLAB = True
+except ImportError:
+    HAS_REPORTLAB = False
 
 # -----------------------------------------------------------------------------
 # Page Configuration
@@ -705,6 +729,628 @@ def build_rag_context(
     return "\n".join(lines)
 
 
+
+# -----------------------------------------------------------------------------
+# Quote Export Builders (Excel .xlsx with live formulas + PDF .pdf via ReportLab)
+# -----------------------------------------------------------------------------
+def build_quote_excel_bytes(
+    quote_data: List[Dict[str, Any]],
+    markup_pct: float,
+    supplier_mode: str,
+    quote_ref: str,
+    quote_date: str,
+) -> bytes:
+    """Build a styled two-sheet Excel workbook: Customer Quote + Internal Margin & Alerts."""
+    wb = openpyxl.Workbook()
+
+    navy_fill = PatternFill("solid", fgColor="1E293B")
+    indigo_fill = PatternFill("solid", fgColor="3730A3")
+    slate_sub_fill = PatternFill("solid", fgColor="EEF2FF")
+    zebra_fill = PatternFill("solid", fgColor="F8FAFC")
+    white_fill = PatternFill("solid", fgColor="FFFFFF")
+    total_fill = PatternFill("solid", fgColor="E0F2FE")
+    alert_fill = PatternFill("solid", fgColor="FFE4E6")
+    drop_fill = PatternFill("solid", fgColor="DCFCE7")
+
+    thin_side = Side(border_style="thin", color="CBD5E1")
+    med_navy = Side(border_style="medium", color="1E293B")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    total_border = Border(left=thin_side, right=thin_side, top=med_navy, bottom=med_navy)
+
+    title_font = Font(name="Calibri", size=16, bold=True, color="FFFFFF")
+    subtitle_font = Font(name="Calibri", size=10, italic=True, color="E2E8F0")
+    hdr_font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    body_font = Font(name="Calibri", size=10, color="0F172A")
+    bold_font = Font(name="Calibri", size=10, bold=True, color="0F172A")
+    label_font = Font(name="Calibri", size=10, bold=True, color="334155")
+    note_font = Font(name="Calibri", size=9, italic=True, color="64748B")
+
+    # ---------------- SHEET 1: Customer Quote (Buyer-Facing) ----------------
+    ws = wb.active
+    ws.title = "Customer Quote"
+    ws.views.sheetView[0].showGridLines = False
+
+    ws.merge_cells("A1:G1")
+    ws["A1"] = "NayaRate AI — Customer Price Quotation"
+    ws["A1"].font = title_font
+    ws["A1"].fill = navy_fill
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 30
+
+    ws.merge_cells("A2:G2")
+    ws["A2"] = "Never Quote Last Month's Rate  |  Verified from Latest Supplier Price Sheets"
+    ws["A2"].font = subtitle_font
+    ws["A2"].fill = indigo_fill
+    ws["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[2].height = 20
+
+    meta_pairs = [
+        ("Quote Reference", quote_ref, "Quote Date", quote_date),
+        ("Currency", "PKR", "Validity", "Subject to latest supplier stock & rate confirmation"),
+    ]
+    for idx, (l1, v1, l2, v2) in enumerate(meta_pairs, start=4):
+        ws.cell(row=idx, column=1, value=l1).font = label_font
+        ws.cell(row=idx, column=1).fill = slate_sub_fill
+        ws.merge_cells(start_row=idx, start_column=2, end_row=idx, end_column=3)
+        ws.cell(row=idx, column=2, value=v1).font = body_font
+        ws.cell(row=idx, column=4, value=l2).font = label_font
+        ws.cell(row=idx, column=4).fill = slate_sub_fill
+        ws.merge_cells(start_row=idx, start_column=5, end_row=idx, end_column=7)
+        ws.cell(row=idx, column=5, value=v2).font = body_font
+        for c in range(1, 8):
+            ws.cell(row=idx, column=c).border = cell_border
+            ws.cell(row=idx, column=c).alignment = Alignment(vertical="center", horizontal="left")
+        ws.row_dimensions[idx].height = 20
+
+    c_headers = ["#", "Item Description", "Unit", "Qty", "Unit Price (PKR)", "Line Total (PKR)", "Rate Date"]
+    header_row = 7
+    ws.row_dimensions[header_row].height = 24
+    for col_i, h in enumerate(c_headers, start=1):
+        cell = ws.cell(row=header_row, column=col_i, value=h)
+        cell.font = hdr_font
+        cell.fill = navy_fill
+        cell.border = cell_border
+        cell.alignment = Alignment(
+            horizontal="right" if col_i in (4, 5, 6) else ("center" if col_i in (1, 7) else "left"),
+            vertical="center",
+            wrap_text=True,
+        )
+
+    start_row = header_row + 1
+    for i, item in enumerate(quote_data):
+        r = start_row + i
+        fill = zebra_fill if i % 2 == 1 else white_fill
+        unit_sell = round(float(item["unit_new"]) * (1.0 + markup_pct / 100.0), 2)
+        vals = [i + 1, item["item"], item["unit"], int(item["qty"]), unit_sell, f"=D{r}*E{r}", item["new_date"]]
+        for col_i, val in enumerate(vals, start=1):
+            c = ws.cell(row=r, column=col_i, value=val)
+            c.font = body_font
+            c.fill = fill
+            c.border = cell_border
+            if col_i in (1, 7):
+                c.alignment = Alignment(horizontal="center", vertical="center")
+            elif col_i == 4:
+                c.alignment = Alignment(horizontal="right", vertical="center")
+                c.number_format = "#,##0"
+            elif col_i in (5, 6):
+                c.alignment = Alignment(horizontal="right", vertical="center")
+                c.number_format = "#,##0"
+            else:
+                c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        ws.row_dimensions[r].height = 21
+
+    end_row = start_row + len(quote_data) - 1
+    tot_row = end_row + 1
+    ws.merge_cells(start_row=tot_row, start_column=1, end_row=tot_row, end_column=3)
+    ws.cell(row=tot_row, column=1, value="TOTAL PAYABLE (PKR)").font = Font(name="Calibri", size=11, bold=True, color="0F172A")
+    ws.cell(row=tot_row, column=1).alignment = Alignment(horizontal="right", vertical="center")
+    ws.cell(row=tot_row, column=4, value=f"=SUM(D{start_row}:D{end_row})").number_format = "#,##0"
+    ws.cell(row=tot_row, column=4).alignment = Alignment(horizontal="right", vertical="center")
+    ws.cell(row=tot_row, column=5, value="—").alignment = Alignment(horizontal="center", vertical="center")
+    ws.cell(row=tot_row, column=6, value=f"=SUM(F{start_row}:F{end_row})").number_format = '"PKR "#,##0'
+    ws.cell(row=tot_row, column=6).alignment = Alignment(horizontal="right", vertical="center")
+    ws.cell(row=tot_row, column=7, value="").alignment = Alignment(horizontal="center", vertical="center")
+    for col_i in range(1, 8):
+        c = ws.cell(row=tot_row, column=col_i)
+        c.fill = total_fill
+        c.border = total_border
+        if col_i != 1:
+            c.font = Font(name="Calibri", size=11, bold=True, color="0F172A")
+    ws.row_dimensions[tot_row].height = 26
+
+    ws.merge_cells(start_row=tot_row + 2, start_column=1, end_row=tot_row + 2, end_column=7)
+    ws.cell(
+        row=tot_row + 2,
+        column=1,
+        value="Note: Internal supplier costs and markup percentages are intentionally omitted from this Customer Quote tab (see 'Internal Margin & Alerts' tab for owner copy).",
+    ).font = note_font
+    ws.merge_cells(start_row=tot_row + 3, start_column=1, end_row=tot_row + 3, end_column=7)
+    ws.cell(
+        row=tot_row + 3,
+        column=1,
+        value="Generated by NayaRate AI  •  Values reflect the latest indexed supplier price sheets in your active session.",
+    ).font = note_font
+
+    for col_i, w in {1: 6, 2: 30, 3: 22, 4: 9, 5: 18, 6: 20, 7: 14}.items():
+        ws.column_dimensions[get_column_letter(col_i)].width = w
+    ws.freeze_panes = "A8"
+    ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+
+    # ---------------- SHEET 2: Internal Margin & Alerts (Owner Copy) ----------------
+    ws2 = wb.create_sheet("Internal Margin & Alerts")
+    ws2.views.sheetView[0].showGridLines = False
+
+    ws2.merge_cells("A1:O1")
+    ws2["A1"] = "NayaRate AI — Internal Cost, Margin & Price-Jump Audit (Confidential)"
+    ws2["A1"].font = title_font
+    ws2["A1"].fill = navy_fill
+    ws2["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws2.row_dimensions[1].height = 28
+
+    ws2.merge_cells("A2:O2")
+    ws2["A2"] = f"Supplier Mode: {supplier_mode}  |  Markup Applied: {markup_pct:g}%  |  Quote Ref: {quote_ref}  |  Date: {quote_date}"
+    ws2["A2"].font = subtitle_font
+    ws2["A2"].fill = indigo_fill
+    ws2["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws2.row_dimensions[2].height = 19
+
+    i_headers = [
+        "Item", "Supplier", "Qty", "Unit", "Old Date", "Old Unit Cost",
+        "Latest Unit Cost", "Cost Subtotal", "Markup %", "Unit Sell Price",
+        "Line Quote Total", "Gross Profit", "Unit Change (PKR)", "Loss Avoided (PKR)", "Source Sheet"
+    ]
+    ih_row = 4
+    ws2.row_dimensions[ih_row].height = 28
+    for col_i, h in enumerate(i_headers, start=1):
+        c = ws2.cell(row=ih_row, column=col_i, value=h)
+        c.font = hdr_font
+        c.fill = navy_fill
+        c.border = cell_border
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    s2 = ih_row + 1
+    for i, item in enumerate(quote_data):
+        r = s2 + i
+        fill = zebra_fill if i % 2 == 1 else white_fill
+        old_val = float(item["unit_old"]) if item["has_old"] else None
+        old_date_val = item["old_date"] if item["has_old"] else "—"
+        row_vals = [
+            item["item"],
+            item["supplier"],
+            int(item["qty"]),
+            item["unit"],
+            old_date_val,
+            old_val,
+            float(item["unit_new"]),
+            f"=C{r}*G{r}",
+            markup_pct / 100.0,
+            f"=G{r}*(1+I{r})",
+            f"=C{r}*J{r}",
+            f"=K{r}-H{r}",
+            f'=IF(ISNUMBER(F{r}),G{r}-F{r},"")',
+            f"=IF(ISNUMBER(F{r}),MAX(0,(G{r}-F{r})*C{r}),0)",
+            f"{item['new_source']} ({item['new_date']})",
+        ]
+        for col_i, val in enumerate(row_vals, start=1):
+            c = ws2.cell(row=r, column=col_i, value=val)
+            c.font = body_font
+            c.fill = fill
+            c.border = cell_border
+            if col_i == 3:
+                c.alignment = Alignment(horizontal="right", vertical="center")
+                c.number_format = "#,##0"
+            elif col_i in (6, 7, 8, 10, 11, 12, 13, 14):
+                c.alignment = Alignment(horizontal="right", vertical="center")
+                c.number_format = "#,##0"
+            elif col_i == 9:
+                c.alignment = Alignment(horizontal="right", vertical="center")
+                c.number_format = "0.0%"
+            elif col_i == 5:
+                c.alignment = Alignment(horizontal="center", vertical="center")
+            else:
+                c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        ws2.row_dimensions[r].height = 22
+
+    e2 = s2 + len(quote_data) - 1
+    t2 = e2 + 1
+    ws2.cell(row=t2, column=1, value="TOTALS").font = bold_font
+    ws2.cell(row=t2, column=3, value=f"=SUM(C{s2}:C{e2})").number_format = "#,##0"
+    ws2.cell(row=t2, column=8, value=f"=SUM(H{s2}:H{e2})").number_format = '"PKR "#,##0'
+    ws2.cell(row=t2, column=11, value=f"=SUM(K{s2}:K{e2})").number_format = '"PKR "#,##0'
+    ws2.cell(row=t2, column=12, value=f"=SUM(L{s2}:L{e2})").number_format = '"PKR "#,##0'
+    ws2.cell(row=t2, column=14, value=f"=SUM(N{s2}:N{e2})").number_format = '"PKR "#,##0'
+    for col_i in range(1, 16):
+        c = ws2.cell(row=t2, column=col_i)
+        c.fill = total_fill
+        c.border = total_border
+        c.font = bold_font
+        if col_i in (3, 8, 11, 12, 14):
+            c.alignment = Alignment(horizontal="right", vertical="center")
+    ws2.row_dimensions[t2].height = 24
+
+    change_rng = f"M{s2}:M{e2}"
+    ws2.conditional_formatting.add(
+        change_rng,
+        CellIsRule(operator="greaterThan", formula=["0"], fill=alert_fill, font=Font(color="9F1239", bold=True)),
+    )
+    ws2.conditional_formatting.add(
+        change_rng,
+        CellIsRule(operator="lessThan", formula=["0"], fill=drop_fill, font=Font(color="166534", bold=True)),
+    )
+
+    k_hdr = t2 + 2
+    ws2.merge_cells(start_row=k_hdr, start_column=1, end_row=k_hdr, end_column=3)
+    ws2.cell(row=k_hdr, column=1, value="ORDER SUMMARY").font = hdr_font
+    ws2.cell(row=k_hdr, column=1).fill = indigo_fill
+    ws2.cell(row=k_hdr, column=1).alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    for col_i in range(1, 4):
+        ws2.cell(row=k_hdr, column=col_i).border = cell_border
+    ws2.row_dimensions[k_hdr].height = 22
+
+    prev_cost_known = sum(
+        float(it["qty"]) * float(it["unit_old"] if it["has_old"] else it["unit_new"])
+        for it in quote_data
+    )
+    summary_kpis = [
+        ("Latest Supplier Cost (PKR)", f"=H{t2}", '"PKR "#,##0'),
+        ("Customer Quote Total (PKR)", f"=K{t2}", '"PKR "#,##0'),
+        ("Gross Profit (PKR)", f"=L{t2}", '"PKR "#,##0'),
+        ("Loss Avoided on Hiked Items (PKR)", f"=N{t2}", '"PKR "#,##0'),
+        ("Net Cost Change vs Old Sheet (PKR)", f"=H{t2}-{prev_cost_known:.2f}", '+"PKR "#,##0;-"PKR "#,##0;"PKR "0'),
+    ]
+
+    for offset, (lbl, formula, nfmt) in enumerate(summary_kpis, start=1):
+        rr = k_hdr + offset
+        ws2.merge_cells(start_row=rr, start_column=1, end_row=rr, end_column=2)
+        c_lbl = ws2.cell(row=rr, column=1, value=lbl)
+        c_lbl.font = label_font
+        c_lbl.fill = slate_sub_fill
+        c_lbl.border = cell_border
+        ws2.cell(row=rr, column=2).border = cell_border
+        c_val = ws2.cell(row=rr, column=3, value=formula)
+        c_val.font = bold_font
+        c_val.number_format = nfmt
+        c_val.alignment = Alignment(horizontal="right", vertical="center")
+        c_val.border = cell_border
+        ws2.row_dimensions[rr].height = 20
+
+    i_widths = {
+        1: 24, 2: 28, 3: 8, 4: 20, 5: 12, 6: 14, 7: 15, 8: 15,
+        9: 11, 10: 15, 11: 16, 12: 14, 13: 16, 14: 17, 15: 34,
+    }
+    for col_i, w in i_widths.items():
+        ws2.column_dimensions[get_column_letter(col_i)].width = w
+    ws2.freeze_panes = "A5"
+    ws2.auto_filter.ref = f"A4:O{e2}"
+    ws2.page_setup.orientation = ws2.ORIENTATION_LANDSCAPE
+    ws2.page_setup.fitToWidth = 1
+    ws2.page_setup.fitToHeight = 0
+    ws2.sheet_properties.pageSetUpPr.fitToPage = True
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def build_quote_pdf_bytes(
+    quote_data: List[Dict[str, Any]],
+    markup_pct: float,
+    supplier_mode: str,
+    quote_ref: str,
+    quote_date: str,
+    include_internal: bool = False,
+) -> bytes:
+    """Build a crisp, print-ready A4 PDF quote using pure-Python ReportLab."""
+    if not HAS_REPORTLAB:
+        raise RuntimeError("reportlab is not installed. Add `reportlab>=4.0.0` to requirements.txt.")
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=A4,
+        leftMargin=16 * mm,
+        rightMargin=16 * mm,
+        topMargin=14 * mm,
+        bottomMargin=14 * mm,
+        title=f"NayaRate AI Quote {quote_ref}",
+    )
+
+    styles = getSampleStyleSheet()
+    st_brand = ParagraphStyle("NRBrand", parent=styles["Title"], fontName="Helvetica-Bold", fontSize=20, textColor=rl_colors.white, leading=24, spaceAfter=2, alignment=0)
+    st_tag = ParagraphStyle("NRTag", parent=styles["Normal"], fontName="Helvetica", fontSize=9.5, textColor=rl_colors.HexColor("#E0E7FF"), leading=12)
+    st_h2 = ParagraphStyle("NRH2", parent=styles["Heading2"], fontName="Helvetica-Bold", fontSize=12, textColor=rl_colors.HexColor("#1E293B"), spaceBefore=10, spaceAfter=6)
+    st_cell = ParagraphStyle("NRCell", parent=styles["Normal"], fontName="Helvetica", fontSize=8.8, textColor=rl_colors.HexColor("#0F172A"), leading=11.5)
+    st_cell_b = ParagraphStyle("NRCellB", parent=st_cell, fontName="Helvetica-Bold")
+    st_cell_r = ParagraphStyle("NRCellR", parent=st_cell, alignment=2)
+    st_cell_br = ParagraphStyle("NRCellBR", parent=st_cell_b, alignment=2)
+    st_hdr = ParagraphStyle("NRHdr", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8.5, textColor=rl_colors.white, leading=11)
+    st_hdr_r = ParagraphStyle("NRHdrR", parent=st_hdr, alignment=2)
+    st_hdr_c = ParagraphStyle("NRHdrC", parent=st_hdr, alignment=1)
+    st_muted = ParagraphStyle("NRMuted", parent=styles["Normal"], fontName="Helvetica-Oblique", fontSize=8, textColor=rl_colors.HexColor("#64748B"), leading=11)
+    st_alert = ParagraphStyle("NRAlert", parent=styles["Normal"], fontName="Helvetica", fontSize=8.6, textColor=rl_colors.HexColor("#881337"), leading=12)
+
+    page_w = A4[0] - 32 * mm
+    story = []
+
+    # ---- PAGE 1: Customer Quotation (Buyer-Facing) ----
+    banner_tbl = Table(
+        [
+            [
+                Paragraph("NayaRate AI", st_brand),
+                Paragraph(
+                    f"<b>CUSTOMER QUOTATION</b><br/><font size='8.5'>Ref: {xml_escape(quote_ref)}<br/>Date: {xml_escape(quote_date)}</font>",
+                    ParagraphStyle("BRight", parent=st_tag, alignment=2, textColor=rl_colors.white, leading=12.5),
+                ),
+            ],
+            [Paragraph("Never Quote Last Month's Rate  •  Verified Supplier Rate Sheet Quotation", st_tag), ""],
+        ],
+        colWidths=[page_w * 0.62, page_w * 0.38],
+    )
+    banner_tbl.setStyle(
+        TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), rl_colors.HexColor("#1E293B")),
+            ("LINEABOVE", (0, 0), (-1, 0), 4, rl_colors.HexColor("#0EA5E9")),
+            ("SPAN", (0, 1), (1, 1)),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 12),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 12),
+            ("TOPPADDING", (0, 0), (-1, 0), 12),
+            ("BOTTOMPADDING", (0, 0), (-1, 0), 4),
+            ("TOPPADDING", (0, 1), (-1, 1), 0),
+            ("BOTTOMPADDING", (0, 1), (-1, 1), 10),
+        ])
+    )
+    story.append(banner_tbl)
+    story.append(Spacer(1, 5 * mm))
+
+    meta_tbl = Table(
+        [[
+            Paragraph(f"<b>Quote Date:</b> {xml_escape(quote_date)}", st_cell),
+            Paragraph("<b>Currency:</b> PKR", st_cell),
+            Paragraph(f"<b>Items:</b> {len(quote_data)}", st_cell),
+            Paragraph("<b>Validity:</b> Subject to latest stock/rate", st_cell),
+        ]],
+        colWidths=[page_w * 0.24, page_w * 0.17, page_w * 0.14, page_w * 0.45],
+    )
+    meta_tbl.setStyle(
+        TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), rl_colors.HexColor("#F1F5F9")),
+            ("BOX", (0, 0), (-1, -1), 0.6, rl_colors.HexColor("#CBD5E1")),
+            ("INNERGRID", (0, 0), (-1, -1), 0.4, rl_colors.HexColor("#E2E8F0")),
+            ("LEFTPADDING", (0, 0), (-1, -1), 8),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ])
+    )
+    story.append(meta_tbl)
+    story.append(Spacer(1, 6 * mm))
+    story.append(Paragraph("Quoted Line Items", st_h2))
+
+    cust_rows = [[
+        Paragraph("#", st_hdr_c),
+        Paragraph("Item Description", st_hdr),
+        Paragraph("Unit", st_hdr),
+        Paragraph("Qty", st_hdr_r),
+        Paragraph("Unit Price (PKR)", st_hdr_r),
+        Paragraph("Line Total (PKR)", st_hdr_r),
+    ]]
+    total_qty = 0
+    total_cost = 0.0
+    total_sell = 0.0
+    hiked_loss_avoided = 0.0
+    net_old_delta = 0.0
+    pdf_alerts = []
+
+    for i, it in enumerate(quote_data, start=1):
+        qty = int(it["qty"])
+        u_new = float(it["unit_new"])
+        u_old = float(it["unit_old"]) if it["has_old"] else u_new
+        u_sell = u_new * (1.0 + markup_pct / 100.0)
+        line_cost = qty * u_new
+        line_sell = line_cost * (1.0 + markup_pct / 100.0)
+        total_qty += qty
+        total_cost += line_cost
+        total_sell += line_sell
+        if it["has_old"]:
+            net_old_delta += (u_new - u_old) * qty
+            if u_new > u_old:
+                diff_u = u_new - u_old
+                pct_u = (diff_u / u_old) * 100.0 if u_old > 0 else 0.0
+                hiked_loss_avoided += qty * diff_u
+                pdf_alerts.append(
+                    f"<b>{xml_escape(it['item'])}</b> ({xml_escape(it['supplier'])}): "
+                    f"jumped <b>+PKR {diff_u:,.0f} (+{pct_u:.1f}%)</b> since {xml_escape(it['old_date'])} "
+                    f"— quoting old rate would lose <b>PKR {qty * diff_u:,.0f}</b>."
+                )
+
+        cust_rows.append([
+            Paragraph(str(i), ParagraphStyle("CIdx", parent=st_cell, alignment=1)),
+            Paragraph(xml_escape(str(it["item"])), st_cell_b),
+            Paragraph(xml_escape(str(it["unit"])), st_cell),
+            Paragraph(f"{qty:,}", st_cell_r),
+            Paragraph(f"{u_sell:,.0f}", st_cell_r),
+            Paragraph(f"{line_sell:,.0f}", st_cell_br),
+        ])
+
+    cust_rows.append([
+        "",
+        Paragraph("<b>TOTAL PAYABLE (PKR)</b>", st_cell_b),
+        "",
+        Paragraph(f"<b>{total_qty:,}</b>", st_cell_br),
+        Paragraph("—", ParagraphStyle("CDash", parent=st_cell, alignment=1)),
+        Paragraph(f"<b>PKR {total_sell:,.0f}</b>", st_cell_br),
+    ])
+
+    cust_tbl = Table(
+        cust_rows,
+        colWidths=[page_w * 0.06, page_w * 0.30, page_w * 0.22, page_w * 0.09, page_w * 0.16, page_w * 0.17],
+        repeatRows=1,
+    )
+    cust_style = [
+        ("BACKGROUND", (0, 0), (-1, 0), rl_colors.HexColor("#1E293B")),
+        ("GRID", (0, 0), (-1, -1), 0.5, rl_colors.HexColor("#CBD5E1")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 6.5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6.5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("BACKGROUND", (0, -1), (-1, -1), rl_colors.HexColor("#E0F2FE")),
+        ("LINEABOVE", (0, -1), (-1, -1), 1.4, rl_colors.HexColor("#0284C7")),
+        ("SPAN", (1, -1), (2, -1)),
+    ]
+    for r_idx in range(1, len(cust_rows) - 1):
+        if r_idx % 2 == 0:
+            cust_style.append(("BACKGROUND", (0, r_idx), (-1, r_idx), rl_colors.HexColor("#F8FAFC")))
+    cust_tbl.setStyle(TableStyle(cust_style))
+    story.append(cust_tbl)
+    story.append(Spacer(1, 7 * mm))
+
+    gt_tbl = Table(
+        [[
+            Paragraph("<b>TOTAL CUSTOMER QUOTE</b><br/><font size='7.8' color='#64748B'>Prices based on latest indexed supplier rate sheets</font>", st_cell),
+            Paragraph(f"<font size='15' color='#0F172A'><b>PKR {total_sell:,.0f}</b></font>", st_cell_r),
+        ]],
+        colWidths=[page_w * 0.62, page_w * 0.38],
+    )
+    gt_tbl.setStyle(
+        TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), rl_colors.HexColor("#EEF2FF")),
+            ("BOX", (0, 0), (-1, -1), 1.0, rl_colors.HexColor("#6366F1")),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 12),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 12),
+            ("TOPPADDING", (0, 0), (-1, -1), 10),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
+        ])
+    )
+    story.append(gt_tbl)
+    story.append(Spacer(1, 8 * mm))
+    story.append(HRFlowable(width="100%", thickness=0.6, color=rl_colors.HexColor("#CBD5E1")))
+    story.append(Spacer(1, 3 * mm))
+    story.append(
+        Paragraph(
+            "Terms: Rates are valid based on the latest available supplier price sheets as of the quote date. Please confirm order quantities before dispatch. "
+            "Generated with NayaRate AI — Never Quote Last Month's Rate.",
+            st_muted,
+        )
+    )
+
+    # ---- PAGE 2: Internal Cost, Margin & Alerts (Owner Copy — Optional) ----
+    if include_internal:
+        total_profit = total_sell - total_cost
+        story.append(PageBreak())
+        int_banner = Table(
+            [[Paragraph("<b>INTERNAL OWNER SUMMARY — CONFIDENTIAL</b><br/><font size='8.5'>Do not forward this page to customers  •  Supplier Mode: " + xml_escape(supplier_mode) + f"  •  Markup: {markup_pct:g}%</font>", st_tag)]],
+            colWidths=[page_w],
+        )
+        int_banner.setStyle(
+            TableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), rl_colors.HexColor("#3730A3")),
+                ("LEFTPADDING", (0, 0), (-1, -1), 12),
+                ("TOPPADDING", (0, 0), (-1, -1), 10),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
+            ])
+        )
+        story.append(int_banner)
+        story.append(Spacer(1, 5 * mm))
+
+        kpi_tbl = Table(
+            [[
+                Paragraph(f"<font size='7.5' color='#64748B'><b>SUPPLIER COST</b></font><br/><font size='11'><b>PKR {total_cost:,.0f}</b></font>", ParagraphStyle("K1", parent=st_cell, alignment=1)),
+                Paragraph(f"<font size='7.5' color='#64748B'><b>QUOTE TOTAL</b></font><br/><font size='11'><b>PKR {total_sell:,.0f}</b></font>", ParagraphStyle("K2", parent=st_cell, alignment=1)),
+                Paragraph(f"<font size='7.5' color='#64748B'><b>GROSS PROFIT</b></font><br/><font size='11' color='#047857'><b>PKR {total_profit:,.0f}</b></font>", ParagraphStyle("K3", parent=st_cell, alignment=1)),
+                Paragraph(f"<font size='7.5' color='#64748B'><b>LOSS AVOIDED</b></font><br/><font size='11' color='#BE123C'><b>PKR {hiked_loss_avoided:,.0f}</b></font>", ParagraphStyle("K4", parent=st_cell, alignment=1)),
+            ]],
+            colWidths=[page_w / 4] * 4,
+        )
+        kpi_tbl.setStyle(
+            TableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), rl_colors.HexColor("#F8FAFC")),
+                ("BOX", (0, 0), (-1, -1), 0.7, rl_colors.HexColor("#CBD5E1")),
+                ("INNERGRID", (0, 0), (-1, -1), 0.6, rl_colors.HexColor("#CBD5E1")),
+                ("TOPPADDING", (0, 0), (-1, -1), 8),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+            ])
+        )
+        story.append(kpi_tbl)
+        story.append(Spacer(1, 5 * mm))
+
+        if pdf_alerts:
+            story.append(Paragraph("Price-Jump Warnings vs. Prior Sheets", st_h2))
+            for al in pdf_alerts:
+                atbl = Table([[Paragraph(al, st_alert)]], colWidths=[page_w])
+                atbl.setStyle(
+                    TableStyle([
+                        ("BACKGROUND", (0, 0), (-1, -1), rl_colors.HexColor("#FFE4E6")),
+                        ("LINEBEFORE", (0, 0), (0, -1), 3, rl_colors.HexColor("#E11D48")),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                        ("TOPPADDING", (0, 0), (-1, -1), 6),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                    ])
+                )
+                story.append(atbl)
+                story.append(Spacer(1, 2.5 * mm))
+
+        story.append(Paragraph("Supplier Cost & Source Audit", st_h2))
+        int_rows = [[
+            Paragraph("Item", st_hdr),
+            Paragraph("Supplier", st_hdr),
+            Paragraph("Qty", st_hdr_r),
+            Paragraph("Old Cost", st_hdr_r),
+            Paragraph("Latest Cost", st_hdr_r),
+            Paragraph("Subtotal", st_hdr_r),
+            Paragraph("Source", st_hdr),
+        ]]
+        for it in quote_data:
+            qty = int(it["qty"])
+            u_new = float(it["unit_new"])
+            old_txt = f"{float(it['unit_old']):,.0f}" if it["has_old"] else "—"
+            int_rows.append([
+                Paragraph(xml_escape(str(it["item"])), st_cell),
+                Paragraph(xml_escape(str(it["supplier"])), st_cell),
+                Paragraph(f"{qty:,}", st_cell_r),
+                Paragraph(old_txt, st_cell_r),
+                Paragraph(f"{u_new:,.0f}", st_cell_r),
+                Paragraph(f"{qty * u_new:,.0f}", st_cell_br),
+                Paragraph(f"{xml_escape(str(it['new_source']))}<br/><font size='7' color='#64748B'>{xml_escape(str(it['new_date']))}</font>", st_cell),
+            ])
+        int_tbl = Table(
+            int_rows,
+            colWidths=[page_w * 0.19, page_w * 0.21, page_w * 0.06, page_w * 0.10, page_w * 0.11, page_w * 0.12, page_w * 0.21],
+            repeatRows=1,
+        )
+        istyle = [
+            ("BACKGROUND", (0, 0), (-1, 0), rl_colors.HexColor("#1E293B")),
+            ("GRID", (0, 0), (-1, -1), 0.45, rl_colors.HexColor("#CBD5E1")),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+        ]
+        for r_idx in range(1, len(int_rows)):
+            if r_idx % 2 == 0:
+                istyle.append(("BACKGROUND", (0, r_idx), (-1, r_idx), rl_colors.HexColor("#F8FAFC")))
+        int_tbl.setStyle(TableStyle(istyle))
+        story.append(int_tbl)
+        story.append(Spacer(1, 3 * mm))
+        sign_lbl = "+" if net_old_delta > 0 else ""
+        story.append(
+            Paragraph(
+                f"Net cost change vs. prior sheets across all items: {sign_lbl}PKR {net_old_delta:,.0f}. "
+                f"Loss Avoided (sum of hiked items only): PKR {hiked_loss_avoided:,.0f}.",
+                st_muted,
+            )
+        )
+
+    doc.build(story)
+    return buf.getvalue()
+
 # -----------------------------------------------------------------------------
 # Session State Initialization
 # -----------------------------------------------------------------------------
@@ -1010,9 +1656,11 @@ with tab_quote:
         )
 
         quote_rows = []
+        quote_data = []
         alerts = []
         total_cost = 0.0
         total_old_cost = 0.0
+        hiked_loss_avoided = 0.0
         has_any_old = False
 
         if selected_items:
@@ -1034,8 +1682,9 @@ with tab_quote:
 
                 qty = qty_map[item_name]
                 unit_new = float(picked["New Price (PKR)"])
-                unit_old = float(picked["Old Price (PKR)"]) if pd.notna(picked["Old Price (PKR)"]) else unit_new
-                if pd.notna(picked["Old Price (PKR)"]):
+                has_old = pd.notna(picked["Old Price (PKR)"])
+                unit_old = float(picked["Old Price (PKR)"]) if has_old else unit_new
+                if has_old:
                     has_any_old = True
 
                 line_cost = qty * unit_new
@@ -1044,12 +1693,14 @@ with tab_quote:
                 total_cost += line_cost
                 total_old_cost += line_old_cost
 
-                if unit_new > unit_old:
+                if has_old and unit_new > unit_old:
                     diff_u = unit_new - unit_old
                     pct_u = (diff_u / unit_old) * 100.0
+                    hiked_loss_avoided += qty * diff_u
                     alerts.append(
-                        f"⚠️ **{item_name}** ({picked['Supplier']}): jumped **+PKR {diff_u:,.0f} (+{pct_u:.1f}%)** "
-                        f"since {picked['Old Date']}! Quoting the old rate would lose **PKR {qty * diff_u:,.0f}** on this order."
+                        f"⚠️ <b>{html.escape(str(item_name))}</b> ({html.escape(str(picked['Supplier']))}): "
+                        f"jumped <b>+PKR {diff_u:,.0f} (+{pct_u:.1f}%)</b> since {html.escape(str(picked['Old Date']))}! "
+                        f"Quoting the old rate would lose <b>PKR {qty * diff_u:,.0f}</b> on this order."
                     )
 
                 quote_rows.append(
@@ -1064,6 +1715,20 @@ with tab_quote:
                         "Source Sheet": f"{picked['New Source']} ({picked['New Date']})",
                     }
                 )
+                quote_data.append(
+                    {
+                        "item": str(item_name),
+                        "supplier": str(picked["Supplier"]),
+                        "qty": int(qty),
+                        "unit": str(picked["Unit"]),
+                        "has_old": bool(has_old),
+                        "old_date": str(picked["Old Date"]) if has_old else "—",
+                        "unit_old": unit_old,
+                        "unit_new": unit_new,
+                        "new_date": str(picked["New Date"]),
+                        "new_source": str(picked["New Source"]),
+                    }
+                )
 
             for a in alerts:
                 st.markdown(f'<div class="jump-alert">{a}</div>', unsafe_allow_html=True)
@@ -1074,15 +1739,21 @@ with tab_quote:
 
             total_sell = total_cost * (1 + markup_pct / 100.0)
             total_profit = total_sell - total_cost
-            saved_loss = max(0.0, total_cost - total_old_cost) if has_any_old else 0.0
+            net_change_vs_old = (total_cost - total_old_cost) if has_any_old else 0.0
 
             q1, q2, q3, q4 = st.columns(4)
             q1.metric("Latest Supplier Cost", f"PKR {total_cost:,.0f}")
             q2.metric("Customer Quote Total", f"PKR {total_sell:,.0f}")
             q3.metric("Gross Profit", f"PKR {total_profit:,.0f}")
-            q4.metric("Loss Avoided vs Old Sheet", f"PKR {saved_loss:,.0f}")
+            q4.metric(
+                "Loss Avoided (Hiked Items)",
+                f"PKR {hiked_loss_avoided:,.0f}",
+                help=(
+                    "Sum of rate hikes avoided vs. prior sheets. "
+                    f"Net cost change across all selected items (including drops): PKR {net_change_vs_old:+,.0f}."
+                ),
+            )
 
-            btn_wa, btn_dl = st.columns([1.2, 1])
             summary_lines = [
                 f"- {r['Qty']} × {r['Item']} ({r['Unit']}) = {r[f'Selling (+{markup_pct:g}%)']}"
                 for r in quote_rows
@@ -1092,15 +1763,66 @@ with tab_quote:
                 + "\n".join(summary_lines)
                 + f"\nTotal Payable: PKR {total_sell:,.0f}\n"
             )
-            with btn_dl:
-                st.download_button(
-                    "⬇️ Download Quote (.txt)",
-                    data=plain_quote,
-                    file_name="nayarate_quote.txt",
-                    mime="text/plain",
-                    use_container_width=True,
-                )
+
+            quote_date_str = date.today().isoformat()
+            quote_ref_str = f"NR-{datetime.now().strftime('%Y%m%d-%H%M')}"
+            excel_bytes = build_quote_excel_bytes(
+                quote_data=quote_data,
+                markup_pct=markup_pct,
+                supplier_mode=sup_choice,
+                quote_ref=quote_ref_str,
+                quote_date=quote_date_str,
+            )
+
+            btn_wa = st.container()
             with btn_wa:
+                pdf_include_internal = st.checkbox(
+                    "Include internal supplier cost, margin & alerts page in PDF (owner copy)",
+                    value=False,
+                    help="Unchecked = clean 1-page Customer Quote safe to send to buyers. Excel always includes both tabs.",
+                )
+                dl_xlsx, dl_pdf, dl_txt = st.columns(3)
+                with dl_xlsx:
+                    st.download_button(
+                        "📊 Download Excel (.xlsx)",
+                        data=excel_bytes,
+                        file_name=f"nayarate_quote_{quote_date_str}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                    )
+                with dl_pdf:
+                    if HAS_REPORTLAB:
+                        pdf_bytes = build_quote_pdf_bytes(
+                            quote_data=quote_data,
+                            markup_pct=markup_pct,
+                            supplier_mode=sup_choice,
+                            quote_ref=quote_ref_str,
+                            quote_date=quote_date_str,
+                            include_internal=pdf_include_internal,
+                        )
+                        st.download_button(
+                            "📄 Download PDF (.pdf)",
+                            data=pdf_bytes,
+                            file_name=f"nayarate_quote_{quote_date_str}.pdf",
+                            mime="application/pdf",
+                            use_container_width=True,
+                        )
+                    else:
+                        st.button(
+                            "📄 PDF Unavailable (add reportlab)",
+                            disabled=True,
+                            use_container_width=True,
+                            help="Add `reportlab>=4.0.0` to requirements.txt on GitHub and reboot the app.",
+                        )
+                with dl_txt:
+                    st.download_button(
+                        "⬇️ Download Quote (.txt)",
+                        data=plain_quote,
+                        file_name=f"nayarate_quote_{quote_date_str}.txt",
+                        mime="text/plain",
+                        use_container_width=True,
+                    )
+
                 if st.button("✨ Draft Ready-to-Send WhatsApp Reply", type="primary", use_container_width=True):
                     if not groq_api_key:
                         st.session_state.whatsapp_draft = plain_quote
